@@ -33,8 +33,10 @@ template <bool B> constexpr auto ct_check = ct_check_t<B>{};
         STDX_PRAGMA(diagnostic push)                                           \
         STDX_PRAGMA(diagnostic ignored "-Wunknown-warning-option")             \
         STDX_PRAGMA(diagnostic ignored "-Wc++26-extensions")                   \
-        constexpr auto S = STDX_CT_FORMAT(__VA_ARGS__);                        \
-        static_assert(B, std::string_view{+S.str});                            \
+        if constexpr (not B) {                                                 \
+            constexpr auto S = STDX_CT_FORMAT(__VA_ARGS__);                    \
+            static_assert(B, std::string_view{+S.str});                        \
+        }                                                                      \
         STDX_PRAGMA(diagnostic pop)                                            \
         return B;                                                              \
     }.template operator()<cond>()
@@ -44,8 +46,10 @@ template <bool B> constexpr auto ct_check = ct_check_t<B>{};
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define STATIC_ASSERT(cond, ...)                                               \
     []<bool B>() -> bool {                                                     \
-        constexpr auto S = STDX_CT_FORMAT(__VA_ARGS__);                        \
-        stdx::detail::ct_check<B>.template emit<+S.str>();                     \
+        if constexpr (not B) {                                                 \
+            constexpr auto S = STDX_CT_FORMAT(__VA_ARGS__);                    \
+            stdx::detail::ct_check<B>.template emit<+S.str>();                 \
+        }                                                                      \
         return B;                                                              \
     }.template operator()<cond>()
 #endif
