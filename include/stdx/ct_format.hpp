@@ -330,23 +330,49 @@ consteval auto perform_format(auto s, auto const &v) -> ct_string<N + 1> {
     return cts;
 }
 
+template <ct_string Fmt> consteval auto has_plain_spec() -> bool {
+    constexpr auto sv = std::string_view{Fmt};
+    return sv.ends_with("{}") and
+           sv.substr(0, sv.size() - 2).find_first_of("{}") ==
+               std::string_view::npos;
+}
+
+template <ct_string Fmt> consteval auto text_before_spec() {
+    constexpr auto n = Fmt.size() - 2;
+    return ct_string<n + 1>{Fmt.value.cbegin(), n};
+}
+
 template <ct_string Fmt, ct_string Name, std::size_t Start, typename Arg>
 constexpr auto format1(Arg arg) {
     if constexpr (requires { arg_value(arg); }) {
-        constexpr auto fmtstr = STDX_FMT_COMPILE(Fmt);
         constexpr auto a = arg_value(arg);
         using a_t = std::remove_cv_t<decltype(a)>;
         if constexpr (is_specialization_of_v<a_t, format_result>) {
             constexpr auto s = convert_input(a.str);
-            constexpr auto sz = fmt::formatted_size(fmtstr, s);
-            constexpr auto cts = perform_format<sz>(fmtstr, s);
+            constexpr auto cts = [&] {
+                if constexpr (has_plain_spec<Fmt>()) {
+                    return text_before_spec<Fmt>() + s;
+                } else {
+                    constexpr auto fmtstr = STDX_FMT_COMPILE(Fmt);
+                    constexpr auto sz = fmt::formatted_size(fmtstr, s);
+                    return perform_format<sz>(fmtstr, s);
+                }
+            }();
             using shifted_named_args_t =
                 detail::apply_offset<Start, 0, typename a_t::named_args_t>;
             return make_format_result<shifted_named_args_t>(cts_t<cts>{},
                                                             a.args);
         } else {
-            constexpr auto sz = fmt::formatted_size(fmtstr, a);
-            constexpr auto cts = perform_format<sz>(fmtstr, a);
+            constexpr auto cts = [&] {
+                if constexpr (is_ct_string<a_t> and has_plain_spec<Fmt>()) {
+                    return text_before_spec<Fmt>() + a;
+                } else {
+                    constexpr auto fmtstr = STDX_FMT_COMPILE(Fmt);
+                    constexpr auto sz = fmt::formatted_size(fmtstr, a);
+                    return perform_format<sz>(fmtstr, a);
+                }
+            }();
+            constexpr auto sz = cts.size();
             if constexpr (not Name.empty()) {
                 using name_info_t = named_arg<Name, a_t, Start, sz>;
                 return make_format_result<type_list<name_info_t>>(cts_t<cts>{});
@@ -384,7 +410,61 @@ template <ct_string Fmt> struct fmt_data {
     constexpr static auto splits = split_specifiers<N + 1>(fmt);
     constexpr static auto last_cts =
         to_ct_string<splits[N].view.size()>(splits[N].view);
+
+    constexpr static auto all_plain_specs = [] {
+        constexpr auto no_braces = [](std::string_view v) {
+            return v.find_first_of("{}") == std::string_view::npos;
+        };
+        for (auto i = std::size_t{}; i < N; ++i) {
+            auto const v = splits[i].view;
+            if (not v.ends_with("{}") or
+                not no_braces(v.substr(0, v.size() - 2))) {
+                return false;
+            }
+        }
+        return no_braces(splits[N].view);
+    }();
+
+    template <std::size_t I>
+    constexpr static auto text_before_spec =
+        to_ct_string<splits[I].view.size() - 2>(
+            splits[I].view.substr(0, splits[I].view.size() - 2));
 };
+
+template <typename T> consteval auto ct_string_arg_value() {
+    using a_t = std::remove_cv_t<decltype(arg_value(T{}))>;
+    if constexpr (is_specialization_of_v<a_t, format_result>) {
+        return convert_input(arg_value(T{}).str);
+    } else {
+        return arg_value(T{});
+    }
+}
+
+template <typename T> consteval auto is_ct_string_arg() -> bool {
+    if constexpr (std::is_default_constructible_v<T> and
+                  requires { arg_value(T{}); }) {
+        constexpr auto a = arg_value(T{});
+        using a_t = std::remove_cv_t<decltype(a)>;
+        if constexpr (is_specialization_of_v<a_t, format_result>) {
+            return std::is_same_v<typename a_t::named_args_t, type_list<>> and
+                   std::is_same_v<std::remove_cv_t<decltype(a.args)>,
+                                  tuple<>> and
+                   is_ct_string<decltype(convert_input(a.str))>;
+        } else {
+            return is_ct_string<a_t>;
+        }
+    } else {
+        return false;
+    }
+}
+
+template <typename Data, typename... Ts> consteval auto join_ct_strings() {
+    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+        return (
+            (Data::template text_before_spec<Is> + ct_string_arg_value<Ts>()) +
+            ... + Data::last_cts);
+    }(std::index_sequence_for<Ts...>{});
+}
 
 [[maybe_unused]] constexpr inline struct format_as_t {
     template <typename T>
@@ -402,19 +482,10 @@ template <ct_string Fmt> struct fmt_data {
 } format_as;
 } // namespace detail
 
-template <ct_string Fmt,
-          template <typename T, T...> typename Output = detail::null_output>
-constexpr auto ct_format = [](auto &&...args) {
-    if constexpr (not same_as<Output<char>, detail::null_output<char>>) {
-        static_assert(detail::ct_format_compatible<Output>);
-    }
-
-    using data = detail::fmt_data<Fmt>;
-
-    static_assert(data::N == sizeof...(args),
-                  "Format string has a mismatch between the number of format "
-                  "specifiers and arguments.");
-
+namespace detail {
+template <ct_string Fmt, template <typename T, T...> typename Output,
+          typename data>
+constexpr auto ct_format_impl(auto &&...args) {
     [[maybe_unused]] auto const format1 = []<std::size_t I>(auto &&arg) {
         constexpr auto fmt = detail::extract_format1_str<
             detail::to_ct_string<data::splits[I].view.size()>(
@@ -433,6 +504,35 @@ constexpr auto ct_format = [](auto &&...args) {
     using NamedArgs =
         typename std::remove_cvref_t<decltype(result)>::named_args_t;
     return make_format_result<NamedArgs>(str, std::move(result).args);
+}
+} // namespace detail
+
+template <ct_string Fmt,
+          template <typename T, T...> typename Output = detail::null_output>
+constexpr auto ct_format = [](auto &&...args) {
+    if constexpr (not same_as<Output<char>, detail::null_output<char>>) {
+        static_assert(detail::ct_format_compatible<Output>);
+    }
+
+    using data = detail::fmt_data<Fmt>;
+
+    static_assert(data::N == sizeof...(args),
+                  "Format string has a mismatch between the number of format "
+                  "specifiers and arguments.");
+
+    if constexpr (data::all_plain_specs and
+                  (detail::is_ct_string_arg<std::remove_cvref_t<
+                       decltype(detail::format_as(FWD(args)))>>() and
+                   ...)) {
+        constexpr auto str = detail::convert_output<
+            detail::join_ct_strings<
+                data, std::remove_cvref_t<decltype(detail::format_as(
+                          FWD(args)))>...>(),
+            Output>();
+        return make_format_result(str);
+    } else {
+        return detail::ct_format_impl<Fmt, Output, data>(FWD(args)...);
+    }
 };
 
 template <ct_string Fmt>
