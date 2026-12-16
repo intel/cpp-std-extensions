@@ -201,6 +201,20 @@ TEST_CASE("format multiple compile-time arguments", "[ct_format]") {
         "Hello A world"_fmt_res);
 }
 
+#ifndef STDX_FREESTANDING
+TEST_CASE("format compile-time strings next to escaped braces", "[ct_format]") {
+    STATIC_CHECK(stdx::ct_format<"a{{b}}c{}d">(CX_VALUE("x")) ==
+                 "a{b}cxd"_fmt_res);
+}
+#endif
+
+TEST_CASE("format nested compile-time format results", "[ct_format]") {
+    STATIC_CHECK(stdx::ct_format<"[{}] ({})">(
+                     stdx::ct_format<"{} == {}">(CX_VALUE("F"), CX_VALUE("G")),
+                     stdx::ct_format<"n{}">(CX_VALUE("y"))) ==
+                 "[F == G] (ny)"_fmt_res);
+}
+
 TEST_CASE("format a runtime argument", "[ct_format]") {
     constexpr auto x = 17;
     constexpr auto expected =
